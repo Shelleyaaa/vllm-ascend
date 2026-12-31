@@ -304,6 +304,38 @@ def _memcache_summary_int(summary: dict[str, str], key: str) -> int:
     return int(float(summary.get(key, "0")))
 
 
+def _read_memcache_prometheus(metrics_url: str) -> dict[str, float]:
+    """Sum MetaService Prometheus samples by metric name."""
+    with urllib.request.urlopen(f"{metrics_url}/metrics", timeout=30) as response:
+        text = response.read().decode("utf-8", errors="replace")
+    metrics: dict[str, float] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        sample, _, value = line.rpartition(" ")
+        name = sample.split("{", 1)[0].strip()
+        try:
+            metrics[name] = metrics.get(name, 0.0) + float(value)
+        except ValueError:
+            continue
+    return metrics
+
+
+def _underfs_stats(root: str) -> tuple[int, int]:
+    """Return file count and total bytes under the local UnderFS root."""
+    file_count = 0
+    total_bytes = 0
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for filename in filenames:
+            try:
+                total_bytes += os.path.getsize(os.path.join(dirpath, filename))
+            except OSError:
+                continue
+            file_count += 1
+    return file_count, total_bytes
+
+
 def _ssd_pressure_prompt(index: int) -> list[int]:
     rng = random.Random(f"dsv41-pd-memcache-ssd-pressure-{index}")
     return [POOL_PROMPT_TOKEN_BASE + rng.randrange(POOL_PROMPT_TOKEN_SPAN) for _ in range(PD_PERF_PROMPT_TOKENS)]
@@ -386,15 +418,14 @@ def _memcache_pd_config() -> dict[str, Any]:
     )
 
 
-def _tier3_readback(*, runner: Any, prompt_ids: list[int], case_name: str) -> tuple[float, str]:
+def _tier3_readback(*, runner: Any, prompt_ids: list[int]) -> tuple[Any, Any, int, str]:
+    """Run one readback and return snapshots, expected hits, and the answer."""
     expected = expected_hit_token_count(len(prompt_ids), PD_BLOCK_SIZE, PD_LCM_BLOCK_SIZE)
     before = snapshot_metrics(runner)
     outputs = runner.generate_greedy([prompt_ids], max_tokens=SECRET_ACC_MAX_TOKENS)
     after = snapshot_metrics(runner)
-    hits = assert_hit_tokens_at_least(before, after, minimum=expected, tag=f"{case_name} tier3-readback")
     answer = extract_pool_answer(outputs[0][1])
-    assert answer == POOL_SECRET, f"[kv_pool_tier3] case={case_name} readback answer {answer!r} != {POOL_SECRET!r}"
-    return hits, answer
+    return before, after, expected, answer
 
 
 def _pd_pool_case(
@@ -438,15 +469,17 @@ def _run_pd_case(case_name: str) -> None:
 
     def verify_tier3(runner: Any) -> None:
         """Prove the perf workload overflowed DRAM and the accuracy prefix is served from SSD."""
-        before = _memcache_summary(metrics_url)
-        evict_before = _memcache_summary_int(before, "evict")
-        flush_before = _memcache_summary_int(before, "flush_bytes")
         perf_evict_deadline = time.monotonic() + PD_SSD_PERF_EVICT_TIMEOUT_SECONDS
-        while evict_before == 0 and time.monotonic() < perf_evict_deadline:
-            time.sleep(PD_SSD_POLL_SECONDS)
+        while True:
             before = _memcache_summary(metrics_url)
             evict_before = _memcache_summary_int(before, "evict")
-            flush_before = _memcache_summary_int(before, "flush_bytes")
+            metrics = _read_memcache_prometheus(metrics_url)
+            evict_running = metrics.get("memcache_evict_running", 0.0)
+            if evict_before > 0 and evict_running == 0:
+                break
+            if time.monotonic() >= perf_evict_deadline:
+                break
+            time.sleep(PD_SSD_POLL_SECONDS)
         if evict_before <= 0:
             # A case whose DRAM tier does not overflow is a sizing problem,
             # not a pool defect.
@@ -456,6 +489,14 @@ def _run_pd_case(case_name: str) -> None:
                 f"dram_used={before.get('dram_used')}, keys={before.get('keys')}); "
                 "no DRAM eviction happened before the tier-3 pressure"
             )
+        if evict_running != 0:
+            raise WatchSetupError(
+                f"[kv_pool_tier3] case={case_name} perf eviction still running before the tier-3 pressure; "
+                "the pressure baseline would be taken mid-eviction"
+            )
+        prom_before = _read_memcache_prometheus(metrics_url)
+        flush_before = prom_before.get("memcache_flush_bytes_total", 0.0)
+        disk_used_before = prom_before.get("memcache_ubs_io_disk_used_bytes", 0.0)
         sent = 0
         deadline = time.monotonic() + PD_SSD_PRESSURE_TIMEOUT_SECONDS
         summary = before
@@ -477,51 +518,104 @@ def _run_pd_case(case_name: str) -> None:
             f"keys={summary.get('keys')} dram_used={summary.get('dram_used')} ssd_used={summary.get('ssd_used')}",
             flush=True,
         )
-        assert evicted > 0, (
-            f"[kv_pool_tier3] case={case_name} no DRAM eviction after {sent} pressure prompts "
-            f"(dram_tier={PD_SSD_DRAM_TIER} per node, dram_used={summary.get('dram_used')}, "
-            f"keys={summary.get('keys')}); the working set never crossed the eviction watermark"
-        )
+        if evicted <= 0:
+            raise WatchSetupError(
+                f"[kv_pool_tier3] case={case_name} no DRAM eviction after {sent} pressure prompts "
+                f"(dram_tier={PD_SSD_DRAM_TIER} per node, dram_used={summary.get('dram_used')}, "
+                f"keys={summary.get('keys')}); the working set never crossed the eviction watermark"
+            )
         flush_deadline = time.monotonic() + PD_SSD_FLUSH_TIMEOUT_SECONDS
-        while _memcache_summary_int(summary, "flush_bytes") <= flush_before and time.monotonic() < flush_deadline:
-            time.sleep(PD_SSD_POLL_SECONDS)
+        last_flush_state: tuple[float, int] | None = None
+        flush_stable = False
+        while True:
             summary = _memcache_summary(metrics_url)
-        flushed = _memcache_summary_int(summary, "flush_bytes") - flush_before
-        assert flushed > 0, (
-            f"[kv_pool_tier3] case={case_name} eviction happened but no SSD flush: "
-            f"flush_bytes did not grow (summary={summary})"
-        )
+            metrics = _read_memcache_prometheus(metrics_url)
+            flushed = metrics.get("memcache_flush_bytes_total", 0.0) - flush_before
+            flush_blobs = _memcache_summary_int(summary, "flush_blobs")
+            file_count, bytes_on_disk = _underfs_stats(PD_SSD_ROOT)
+            evict_running = metrics.get("memcache_evict_running", 0.0)
+            flush_state = (flushed, flush_blobs)
+            if flushed > 0 and bytes_on_disk > 0 and evict_running == 0 and flush_state == last_flush_state:
+                flush_stable = True
+                break
+            last_flush_state = flush_state
+            if time.monotonic() >= flush_deadline:
+                break
+            time.sleep(PD_SSD_POLL_SECONDS)
+        if flushed <= 0:
+            raise WatchSetupError(
+                f"[kv_pool_tier3] case={case_name} eviction happened but no SSD flush: "
+                f"flush_bytes did not grow (summary={summary})"
+            )
+        if bytes_on_disk <= 0:
+            raise WatchSetupError(
+                f"[kv_pool_tier3] case={case_name} UnderFS directory {PD_SSD_ROOT} has no flushed data: "
+                f"files={file_count}, bytes={bytes_on_disk}"
+            )
+        if evict_running != 0:
+            raise WatchSetupError(
+                f"[kv_pool_tier3] case={case_name} eviction still running before readback; "
+                "the readback could observe a partially spilled prefix"
+            )
+        if not flush_stable:
+            raise WatchSetupError(
+                f"[kv_pool_tier3] case={case_name} SSD flush did not stabilize before readback "
+                f"(flush_bytes_delta={flushed:.0f}, flush_blobs={flush_blobs}, files={file_count}, "
+                f"bytes={bytes_on_disk})"
+            )
+        disk_status = metrics.get("memcache_ubs_io_disk_status")
+        if disk_status is not None and disk_status != 0:
+            raise WatchSetupError(f"[kv_pool_tier3] case={case_name} SSD disk status is {disk_status:.0f}, expected 0")
+        disk_used = metrics.get("memcache_ubs_io_disk_used_bytes", 0.0)
         print(
-            f"[kv_pool_tier3] case={case_name} tier-3 WRITE confirmed flush_bytes_delta={flushed} "
-            f"dram_used={summary.get('dram_used')} ssd_used={summary.get('ssd_used')}",
+            f"[kv_pool_tier3] case={case_name} tier-3 WRITE confirmed flush_bytes_delta={flushed:.0f} "
+            f"files={file_count} bytes={bytes_on_disk} disk_used_delta={disk_used - disk_used_before:.0f} "
+            f"disk_status={disk_status} dram_used={summary.get('dram_used')} ssd_used={summary.get('ssd_used')}",
             flush=True,
         )
-        # The accuracy prefix was the first block written to the pool, so LRU
-        # eviction moved it to SSD. A fresh request may only hit via rewarm.
+        # The accuracy prefix predates the perf workload. Pool output gates
+        # first; only a correct readback is then required to show SSD rewarm
+        # evidence, so a lease or rewarm failure is not mislabeled as setup.
         tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(PD_MODEL), trust_remote_code=True)
         prompt_ids = build_pool_accuracy_prompt(tokenizer, PD_ACCURACY_TOKENS, PD_MAX_MODEL_LEN, secret=secret)
-        hits, answer = _tier3_readback(runner=runner, prompt_ids=prompt_ids, case_name=case_name)
+        pool_before, pool_after, expected_hits, answer = _tier3_readback(runner=runner, prompt_ids=prompt_ids)
+        hits = pool_before.delta_hits(pool_after)
         after = _memcache_summary(metrics_url)
         rewarm_before = _memcache_summary_int(summary, "rewarm_bytes_total")
         rewarm_after = _memcache_summary_int(after, "rewarm_bytes_total")
         rewarm_failed = _memcache_summary_int(after, "rewarm_fail") - _memcache_summary_int(summary, "rewarm_fail")
         print(
-            f"[kv_pool_tier3] case={case_name} readback hits={hits:.0f} answer={answer} "
+            f"[kv_pool_tier3] case={case_name} readback hits={hits:.0f} "
+            f"queries={pool_before.delta_queries(pool_after):.0f} answer={answer} "
             f"rewarm_bytes_delta={rewarm_after - rewarm_before} rewarm_fail_delta={rewarm_failed} "
             f"get_hit_dram={after.get('get_hit_dram')} get_hit_ssd={after.get('get_hit_ssd')} "
             f"ssd_used={after.get('ssd_used')}",
             flush=True,
         )
-        assert rewarm_after > rewarm_before, (
-            f"[kv_pool_tier3] case={case_name} readback hit {hits:.0f} tokens but rewarm_bytes_total "
-            f"did not grow (before={rewarm_before}, after={rewarm_after}); the hit was not served from SSD"
+        hits = assert_hit_tokens_at_least(
+            pool_before, pool_after, minimum=expected_hits, tag=f"{case_name} tier3-readback"
         )
+        assert answer == POOL_SECRET, f"[kv_pool_tier3] case={case_name} readback answer {answer!r} != {POOL_SECRET!r}"
         assert rewarm_failed == 0, (
             f"[kv_pool_tier3] case={case_name} rewarm_fail grew by {rewarm_failed} during SSD read-back"
         )
+        rewarm_deadline = time.monotonic() + PD_SSD_FLUSH_TIMEOUT_SECONDS
+        while rewarm_after <= rewarm_before and time.monotonic() < rewarm_deadline:
+            time.sleep(PD_SSD_POLL_SECONDS)
+            after = _memcache_summary(metrics_url)
+            rewarm_after = _memcache_summary_int(after, "rewarm_bytes_total")
+            rewarm_failed = _memcache_summary_int(after, "rewarm_fail") - _memcache_summary_int(summary, "rewarm_fail")
+        assert rewarm_failed == 0, (
+            f"[kv_pool_tier3] case={case_name} rewarm_fail grew by {rewarm_failed} during SSD read-back"
+        )
+        if rewarm_after <= rewarm_before:
+            raise WatchSetupError(
+                f"[kv_pool_tier3] case={case_name} readback hit {hits:.0f} tokens but rewarm_bytes_total "
+                f"did not grow (before={rewarm_before}, after={rewarm_after}); the hit was not served from SSD"
+            )
         print(
             f"[kv_pool_tier3] case={case_name} PASS dram_tier={PD_SSD_DRAM_TIER} prompts={sent} "
-            f"perf_evict={evict_before} evicted={evicted} flushed={flushed} "
+            f"perf_evict={evict_before} evicted={evicted} flushed={flushed:.0f} "
             f"readback_hits={hits:.0f} answer={answer}",
             flush=True,
         )
